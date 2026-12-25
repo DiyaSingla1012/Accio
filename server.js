@@ -9,9 +9,8 @@ const Redis = require('ioredis');
 const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
-// Never use a published fallback. Development gets a process-local key; production must configure one.
-if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) throw new Error('JWT_SECRET is required in production');
-const SECRET = process.env.JWT_SECRET || crypto.randomBytes(48).toString('hex');
+if (!process.env.JWT_SECRET) throw new Error('JWT_SECRET is required');
+const SECRET = process.env.JWT_SECRET;
 const ADMIN_EMAILS = new Set((process.env.ADMIN_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
 const LLM_URL = process.env.LLM_BASE_URL;
 const LLM_KEY = process.env.LLM_API_KEY;
@@ -28,8 +27,9 @@ let db;
 try { db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch { db = initialData(); }
 for (const key of Object.keys(initialData())) if (db[key] === undefined) db[key] = initialData()[key];
 function save() { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2)); }
-function newCycle() { return { id: `match_${Date.now()}`, innings: 1, status: 'LIVE', batting: 'India', bowling: 'Australia', target: null, firstInningsRuns: null }; }
+function newCycle() { return { id: `match_${Date.now()}`, innings: 1, status: 'LIVE', batting: 'India', bowling: 'Australia', target: null, firstInningsRuns: null, striker: 0, nonStriker: 1, nextBatter: 2, bowlerIndex: 0, bowlingFigures: {} }; }
 if (!db.activeCycle) { db.activeCycle = newCycle(); save(); }
+for (const [key, value] of Object.entries(newCycle())) if (db.activeCycle[key] === undefined) db.activeCycle[key] = value;
 
 const match = {
   id: 'demo', status: 'LIVE', title: 'India vs Australia', venue: 'Krikbuzz Arena, Mumbai',
@@ -41,11 +41,12 @@ function stats() {
   const balls = db.balls.filter(b => b.matchId === 'demo' && b.cycleId === db.activeCycle.id && b.innings === db.activeCycle.innings);
   const runs = balls.reduce((sum, b) => sum + b.runs, 0);
   const wickets = balls.filter(b => b.wicket).length;
-  const legal = balls.filter(b => !b.extra || b.extra === 'bye' || b.extra === 'legbye').length;
+  const legal = balls.filter(legalBall).length;
   const runRate = legal ? (runs / (legal / 6)).toFixed(2) : '0.00';
   return { runs, wickets, legal, over: `${Math.floor(legal / 6)}.${legal % 6}`, runRate, balls };
 }
-function matchPayload() { syncMatch(); const s = stats(); const needed = match.target ? Math.max(0, match.target - s.runs) : null; const left = Math.max(0, 120 - s.legal); return { ...match, score: `${s.runs}/${s.wickets}`, overs: s.over, runRate: s.runRate, requiredRunRate: needed !== null && left ? (needed / (left / 6)).toFixed(2) : null, lastSeq: db.nextSeq - 1 }; }
+function legalBall(ball) { return !['wide', 'noball'].includes(ball.extra); }
+function matchPayload() { syncMatch(); const s = stats(); const needed = match.target ? Math.max(0, match.target - s.runs) : null; const left = Math.max(0, 120 - s.legal); return { ...match, score: `${s.runs}/${s.wickets}`, overs: s.over, legalBalls: s.legal, runRate: s.runRate, requiredRunRate: needed !== null && left ? (needed / (left / 6)).toFixed(2) : null, lastSeq: db.nextSeq - 1 }; }
 function bucketFor(runs) { return runs <= 5 ? '0-5' : runs <= 10 ? '6-10' : '11+'; }
 function nextPredictableOver() { const legal = stats().legal; return Math.floor(legal / 6) + 1 + (legal % 6 ? 1 : 0); }
 function scoreCompletedOvers() {
@@ -53,7 +54,7 @@ function scoreCompletedOvers() {
   db.balls.filter(b => b.matchId === 'demo' && b.cycleId === db.activeCycle.id && b.innings === db.activeCycle.innings).forEach(b => { (byOver[b.over + 1] ||= []).push(b); });
   db.predictions.filter(p => !p.scored && p.cycleId === db.activeCycle.id && p.innings === db.activeCycle.innings).forEach(p => {
     const deliveries = byOver[p.over];
-    const legal = deliveries?.filter(b => !b.extra || b.extra === 'bye' || b.extra === 'legbye').length || 0;
+    const legal = deliveries?.filter(legalBall).length || 0;
     if (legal < 6) return;
     const actualBucket = bucketFor(deliveries.reduce((sum, b) => sum + b.runs, 0));
     const distance = Math.abs(['0-5','6-10','11+'].indexOf(p.bucket) - ['0-5','6-10','11+'].indexOf(actualBucket));
@@ -148,6 +149,7 @@ function broadcastLocal(message) {
   const text = JSON.stringify(message);
   wss.clients.forEach(client => {
     if (client.readyState !== WebSocket.OPEN || client.matchId !== 'demo') return;
+    if (client.replaying) { client.pending.push(message); return; }
     // A slow consumer must not accumulate unbounded delivery buffers or impact all fans.
     if (client.bufferedAmount > 1024 * 1024) return client.terminate();
     client.send(text);
@@ -170,14 +172,20 @@ server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, `http://${req.headers.host}`); if (url.pathname !== '/ws') return socket.destroy();
   wss.handleUpgrade(req, socket, head, ws => {
     ws.matchId = url.searchParams.get('matchId') || 'demo'; const since = Math.max(0, Number(url.searchParams.get('since') || 0));
-    // This synchronous replay runs before connection is exposed to broadcasts, preventing a replay/live gap.
-    db.balls.filter(b => b.matchId === ws.matchId && b.seq > since).sort((a,b) => a.seq - b.seq).forEach(b => ws.send(JSON.stringify({ type: 'ball', ...b })));
+    // ws is already in wss.clients after handleUpgrade. Queue live messages while replaying,
+    // then de-duplicate and flush them after the ordered historical snapshot.
+    ws.replaying = true; ws.pending = []; let highest = since;
+    db.balls.filter(b => b.matchId === ws.matchId && b.seq > since).sort((a,b) => a.seq - b.seq).forEach(b => { highest = b.seq; ws.send(JSON.stringify({ type: 'ball', ...b })); });
+    ws.replaying = false;
+    ws.pending.sort((a,b) => (a.seq || 0) - (b.seq || 0)).forEach(message => { if (message.type !== 'ball' || message.seq > highest) { if (message.type === 'ball') highest = message.seq; ws.send(JSON.stringify(message)); } });
+    ws.pending = [];
     ws.isAlive = true; ws.on('pong', () => { ws.isAlive = true; }); wss.emit('connection', ws, req);
   });
 });
 setInterval(() => wss.clients.forEach(ws => { if (!ws.isAlive) return ws.terminate(); ws.isAlive = false; ws.ping(); }), 30000).unref();
-const outcomes = [0, 1, 1, 1, 2, 2, 3, 4, 4, 6, 'W', 'WD'];
-const batters = ['Rohit Sharma', 'Shubman Gill', 'Virat Kohli', 'Suryakumar Yadav'];
+const outcomes = [{runs:0},{runs:1},{runs:1},{runs:2},{runs:3},{runs:4},{runs:4},{runs:6},{wicket:true},{extra:'wide',runs:1},{extra:'noball',runs:1},{extra:'bye',runs:1},{extra:'legbye',runs:1}];
+const lineups = { India: ['Rohit Sharma', 'Shubman Gill', 'Virat Kohli', 'Suryakumar Yadav', 'Rishabh Pant', 'Hardik Pandya', 'Ravindra Jadeja', 'Kuldeep Yadav', 'Jasprit Bumrah', 'Mohammed Siraj', 'Arshdeep Singh'], Australia: ['David Warner', 'Travis Head', 'Mitchell Marsh', 'Steve Smith', 'Glenn Maxwell', 'Marcus Stoinis', 'Tim David', 'Pat Cummins', 'Mitchell Starc', 'Adam Zampa', 'Josh Hazlewood'] };
+const bowlingUnits = { India: ['Jasprit Bumrah', 'Mohammed Siraj', 'Kuldeep Yadav', 'Hardik Pandya', 'Ravindra Jadeja'], Australia: ['Pat Cummins', 'Mitchell Starc', 'Josh Hazlewood', 'Adam Zampa', 'Marcus Stoinis'] };
 // This is the local AI adapter. It derives a single line strictly from delivery fields;
 // replacing it with a hosted LLM does not affect delivery persistence or websocket latency.
 function aiCommentary(ball) {
@@ -204,7 +212,7 @@ function finishInnings(s) {
   createInningsSummary(); db.activeCycle.status = 'INNINGS_BREAK';
   if (db.activeCycle.innings === 1) {
     db.activeCycle.firstInningsRuns = s.runs; db.activeCycle.target = s.runs + 1; save(); broadcast({ type: 'match_status', match: matchPayload() });
-    setTimeout(() => { db.activeCycle.innings = 2; db.activeCycle.status = 'LIVE'; [db.activeCycle.batting, db.activeCycle.bowling] = [db.activeCycle.bowling, db.activeCycle.batting]; save(); broadcast({ type: 'match_status', match: matchPayload() }); }, 9000);
+    setTimeout(() => { Object.assign(db.activeCycle, { innings: 2, status: 'LIVE', striker: 0, nonStriker: 1, nextBatter: 2, bowlerIndex: 0, bowlingFigures: {} }); [db.activeCycle.batting, db.activeCycle.bowling] = [db.activeCycle.bowling, db.activeCycle.batting]; save(); broadcast({ type: 'match_status', match: matchPayload() }); }, 9000);
   } else {
     const won = s.runs >= db.activeCycle.target; const result = won ? `${db.activeCycle.batting} won by ${10 - s.wickets} wickets` : `${db.activeCycle.bowling} won by ${db.activeCycle.target - 1 - s.runs} runs`;
     db.activeCycle.status = 'COMPLETED'; db.activeCycle.result = result; save(); broadcast({ type: 'match_status', match: { ...matchPayload(), result } });
@@ -213,13 +221,19 @@ function finishInnings(s) {
 }
 function simulateBall() {
   if (db.activeCycle.status !== 'LIVE') return null;
-  const s = stats(); const value = outcomes[Math.floor(Math.random() * outcomes.length)]; const wicket = value === 'W'; const wide = value === 'WD'; const runs = wicket ? 0 : wide ? 1 : value;
-  const batter = batters[(s.wickets + Math.floor(s.legal / 12)) % batters.length];
-  const ball = { type: 'ball', matchId: 'demo', cycleId: db.activeCycle.id, innings: db.activeCycle.innings, seq: db.nextSeq++, over: Math.floor(s.legal / 6), ball: (s.legal % 6) + 1, runs, batterRuns: wide ? 0 : runs, batter, wicket, dismissal: wicket ? 'bowled' : null, extra: wide ? 'wide' : null, timestamp: new Date().toISOString() };
+  const s = stats(), outcome = outcomes[Math.floor(Math.random() * outcomes.length)], cycle = db.activeCycle;
+  const lineup = lineups[cycle.batting], bowlers = bowlingUnits[cycle.bowling], batter = lineup[cycle.striker], bowler = bowlers[cycle.bowlerIndex % bowlers.length];
+  const extra = outcome.extra || null, wicket = Boolean(outcome.wicket), runs = outcome.runs || 0, batterRuns = extra === 'wide' || extra === 'noball' || extra === 'bye' || extra === 'legbye' ? 0 : runs;
+  const ball = { type: 'ball', matchId: 'demo', cycleId: cycle.id, innings: cycle.innings, seq: db.nextSeq++, over: Math.floor(s.legal / 6), ball: (s.legal % 6) + 1, runs, batterRuns, batter, nonStriker: lineup[cycle.nonStriker], bowler, wicket, dismissal: wicket ? 'bowled' : null, extra, timestamp: new Date().toISOString() };
   // Delivery persistence and fan-out happen first. Commentary generation is independent of the live path.
-  db.balls.push(ball); scoreCompletedOvers(); const updated = stats(); ball.score = `${updated.runs}/${updated.wickets}`; ball.overs = updated.over; ball.runRate = updated.runRate;
+  db.balls.push(ball);
+  const figure = cycle.bowlingFigures[bowler] ||= { balls: 0, runs: 0, wickets: 0 }; figure.runs += runs; if (legalBall(ball)) figure.balls++; if (wicket) figure.wickets++;
+  if (wicket) { cycle.striker = cycle.nextBatter++; } else if (runs % 2 === 1) [cycle.striker, cycle.nonStriker] = [cycle.nonStriker, cycle.striker];
+  if (legalBall(ball) && (s.legal + 1) % 6 === 0) { [cycle.striker, cycle.nonStriker] = [cycle.nonStriker, cycle.striker]; cycle.bowlerIndex++; }
+  scoreCompletedOvers(); const updated = stats(); ball.score = `${updated.runs}/${updated.wickets}`; ball.overs = updated.over; ball.runRate = updated.runRate; ball.bowlerFigures = cycle.bowlingFigures;
   ball.commentary = aiCommentary(ball);
-  if (db.balls.length > 1000) db.balls.splice(0, db.balls.length - 1000); save(); broadcast(ball);
+  // Historical deliveries are retained so any reconnecting client can replay by global sequence.
+  save(); broadcast(ball);
   // Optional OpenAI-compatible provider runs after persistence and initial fan-out.
   llm(`Write one cricket commentary line from only this JSON. Do not add facts: ${JSON.stringify({ over: ball.over, ball: ball.ball, runs: ball.runs, extra: ball.extra, wicket: ball.wicket, batter: ball.batter })}`).then(text => { if (text) { ball.commentary = text.slice(0, 240); save(); broadcast({ type: 'commentary', seq: ball.seq, commentary: ball.commentary }); } });
   if (updated.legal >= 120 || updated.wickets >= 10 || (db.activeCycle.innings === 2 && updated.runs >= db.activeCycle.target)) setImmediate(() => finishInnings(updated));
