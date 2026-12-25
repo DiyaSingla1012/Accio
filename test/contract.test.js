@@ -1,18 +1,22 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const port = 3178;
+const dataFile = path.join(__dirname, '.contract-data.json');
 let server;
 test.before(async () => {
-  server = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT: String(port), JWT_SECRET: 'test-secret' } });
+  try { fs.unlinkSync(dataFile); } catch {}
+  server = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT: String(port), JWT_SECRET: 'test-secret', DATA_FILE: dataFile } });
   for (let i = 0; i < 30; i++) {
     try { if ((await fetch(`http://127.0.0.1:${port}/api/health`)).ok) return; } catch {}
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   throw new Error('Test server did not start');
 });
-test.after(() => server.kill());
+test.after(() => { server.kill(); try { fs.unlinkSync(dataFile); } catch {} });
 test('health and match contract are available', async () => {
   const health = await fetch(`http://localhost:${port}/api/health`).then(r => r.json());
   assert.deepEqual(health, { status: 'ok' });

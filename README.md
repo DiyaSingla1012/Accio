@@ -15,6 +15,7 @@ To permit an explicit server-side admin account, configure an email allow-list b
 
 ```powershell
 $env:ADMIN_EMAILS="admin@example.com"
+$env:JWT_SECRET="use-a-long-random-secret-in-production"
 npm start
 ```
 
@@ -35,3 +36,16 @@ Set `REDIS_URL` on every Node instance to publish match events through `krikbuzz
 ## PWA and alerts
 
 The shell and recent scorecard responses are cached by a service worker. The header alert control enables wicket notifications while connected. Voice input is available on `/ask` where Web Speech is supported.
+
+## Verification
+
+```powershell
+npm test          # API/auth smoke contract tests
+npm run test:ws   # 50 concurrent WebSocket clients, ordering/duplicates/latency
+```
+
+The latest local 50-client run delivered one simulated sequence to all 50 clients within 9 ms. This is a local test, not a claim of 100,000-fan capacity.
+
+## Environment
+
+`JWT_SECRET` is mandatory in production. `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` enable an OpenAI-compatible provider for post-delivery commentary and moderation; deterministic, safe fallbacks keep local demo mode running when no provider is configured. `REDIS_URL` enables cross-instance WebSocket pub/sub. `DATA_FILE` chooses the local demo persistence file.

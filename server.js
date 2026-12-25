@@ -6,14 +6,17 @@ const path = require('path');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const Redis = require('ioredis');
+const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
-const SECRET = process.env.JWT_SECRET || 'krikbuzz-demo-secret-change-me';
+// Never use a published fallback. Development gets a process-local key; production must configure one.
+if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) throw new Error('JWT_SECRET is required in production');
+const SECRET = process.env.JWT_SECRET || crypto.randomBytes(48).toString('hex');
 const ADMIN_EMAILS = new Set((process.env.ADMIN_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
 const LLM_URL = process.env.LLM_BASE_URL;
 const LLM_KEY = process.env.LLM_API_KEY;
 const LLM_MODEL = process.env.LLM_MODEL || 'gpt-4o-mini';
-const DATA_FILE = path.join(__dirname, 'data.json');
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
@@ -67,6 +70,12 @@ function auth(required = true) {
     catch { return res.status(401).json({ error: 'Invalid or expired token' }); }
   };
 }
+async function moderate(text) {
+  // Prefer the configured provider; the fallback fails closed only for clear abuse.
+  const verdict = await llm(`Classify this single chat message as SAFE or BLOCK for abuse, hate, threats, harassment, sexual content, or profanity. Reply exactly SAFE or BLOCK. Message: ${JSON.stringify(text)}`);
+  if (verdict) return /^SAFE\b/i.test(verdict) ? 'SAFE' : 'BLOCK';
+  return /(hate\s*(you|all)|kill\s*(you|yourself)|idiot|moron|abuse|slur|fuck|bitch)/i.test(text) ? 'BLOCK' : 'SAFE';
+}
 function findMatch(req, res, next) { if (req.params.id !== 'demo') return res.status(404).json({ error: 'Match not found' }); next(); }
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
@@ -104,22 +113,25 @@ app.get('/api/matches/:id/leaderboard', findMatch, (req, res) => {
   const board = Object.values(db.predictions.filter(p => p.cycleId === db.activeCycle.id).reduce((a, p) => { if (!a[p.userId]) a[p.userId] = { userId: p.userId, name: p.userName, points: 0, predictions: 0 }; a[p.userId].points += p.points; a[p.userId].predictions++; return a; }, {})).sort((a,b) => b.points-a.points || b.predictions-a.predictions);
   res.json({ leaderboard: board });
 });
-app.post('/api/matches/:id/chat', auth(), findMatch, (req, res) => {
+app.post('/api/matches/:id/chat', auth(), findMatch, async (req, res) => {
   const text = String(req.body?.text || '').trim(); if (!text || text.length > 500) return res.status(400).json({ error: 'Chat text must be 1–500 characters' });
   const recent = db.chat.filter(c => c.matchId === req.params.id && c.userId === req.user.id && Date.now() - new Date(c.createdAt).getTime() < 10000);
   if (recent.length >= 5) return res.status(429).json({ error: 'Slow down: maximum 5 messages per 10 seconds.' });
-  // Deliberately isolated moderation step: only text is inspected, and a blocked message never reaches storage or sockets.
-  const blocked = /(hate\s*(you|all)|kill\s*(you|yourself)|idiot|moron|abuse|slur|fuck|bitch)/i.test(text); if (blocked) return res.status(422).json({ error: 'Message held by AI moderation' });
+  if (await moderate(text) === 'BLOCK') return res.status(422).json({ error: 'Message held by AI moderation' });
   const message = { id: `c_${Date.now()}`, matchId: req.params.id, userId: req.user.id, name: req.user.name, text, createdAt: new Date().toISOString() }; db.chat.push(message); save(); broadcast({ type: 'chat', message }); res.status(201).json({ message });
 });
 app.get('/api/matches/:id/chat', findMatch, (req,res) => res.json({ messages: db.chat.filter(c => c.matchId === req.params.id).slice(-50) }));
 app.post('/api/matches/:id/ask', findMatch, (req, res) => {
   const question = String(req.body?.question || '').trim(); if (!question) return res.status(400).json({ error: 'question is required' });
   const s = stats();
-  const batters = {};
+  const batters = {}; const boundaries = {}; let extras = 0;
   s.balls.forEach(b => { if (b.batter) batters[b.batter] = (batters[b.batter] || 0) + b.batterRuns; });
+  s.balls.forEach(b => { if (b.batterRuns === 4 || b.batterRuns === 6) boundaries[b.batter] = (boundaries[b.batter] || 0) + 1; if (b.extra) extras += b.runs; });
   const leaders = Object.entries(batters).sort((a,b) => b[1] - a[1]);
-  const answer = /top scorer|most runs|highest scorer/i.test(question) ? (leaders.length ? `${leaders[0][0]} is the top scorer with ${leaders[0][1]} runs.` : 'I do not have enough stored ball data to identify a top scorer yet.') : /score|run rate|runs/i.test(question) ? `India are ${s.runs}/${s.wickets} after ${s.over} overs, at a run rate of ${s.runRate}.` : /wicket/i.test(question) ? `India have lost ${s.wickets} wicket${s.wickets === 1 ? '' : 's'} so far.` : 'I can answer only from the stored match data. Try asking for the score, run rate, wickets, or top scorer.';
+  const topBoundary = Object.entries(boundaries).sort((a,b) => b[1] - a[1])[0];
+  const named = Object.entries(batters).find(([name]) => question.toLowerCase().includes(name.toLowerCase()));
+  const current = matchPayload();
+  const answer = /top scorer|most runs|highest scorer/i.test(question) ? (leaders.length ? `${leaders[0][0]} is the top scorer with ${leaders[0][1]} runs.` : 'The stored match data cannot identify a top scorer yet.') : /most boundaries|highest boundaries/i.test(question) ? (topBoundary ? `${topBoundary[0]} has the most boundaries: ${topBoundary[1]}.` : 'The stored match data has no boundaries yet.') : /target|required run rate/i.test(question) ? (current.target ? `The target is ${current.target}; the required run rate is ${current.requiredRunRate}.` : 'There is no target until the first innings ends.') : /result|who won/i.test(question) ? (current.status === 'COMPLETED' ? current.result : 'The match is not completed yet.') : /extras/i.test(question) ? `Extras recorded in this innings: ${extras}.` : named && /score|runs/i.test(question) ? `${named[0]} has scored ${named[1]} runs.` : /score|run rate|runs|over/i.test(question) ? `${current.batting} are ${s.runs}/${s.wickets} after ${s.over} overs, at a run rate of ${s.runRate}.` : /wicket/i.test(question) ? `${current.batting} have lost ${s.wickets} wicket${s.wickets === 1 ? '' : 's'} so far.` : 'The stored match data cannot answer that question. Try score, wickets, run rate, top scorer, boundaries, extras, target, or result.';
   res.json({ answer });
 });
 app.get('/api/matches/:id/summary', findMatch, (req, res) => {
@@ -132,7 +144,15 @@ app.post('/api/matches/:id/simulate', auth(), findMatch, (req,res) => { if (req.
 app.get(['/', '/login', '/signup', '/predict', '/chat', '/ask'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 
 const server = http.createServer(app); const wss = new WebSocket.Server({ noServer: true });
-function broadcastLocal(message) { const text = JSON.stringify(message); wss.clients.forEach(client => { if (client.readyState === WebSocket.OPEN && client.matchId === 'demo') client.send(text); }); }
+function broadcastLocal(message) {
+  const text = JSON.stringify(message);
+  wss.clients.forEach(client => {
+    if (client.readyState !== WebSocket.OPEN || client.matchId !== 'demo') return;
+    // A slow consumer must not accumulate unbounded delivery buffers or impact all fans.
+    if (client.bufferedAmount > 1024 * 1024) return client.terminate();
+    client.send(text);
+  });
+}
 // Set REDIS_URL to fan each event out through Redis. Every Node instance subscribes,
 // so connected fans receive the same event regardless of which instance they joined.
 let redisPublisher = null;
@@ -148,8 +168,14 @@ if (process.env.REDIS_URL) {
 function broadcast(message) { if (redisPublisher?.status === 'ready') redisPublisher.publish('krikbuzz:match-events', JSON.stringify(message)); else broadcastLocal(message); }
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, `http://${req.headers.host}`); if (url.pathname !== '/ws') return socket.destroy();
-  wss.handleUpgrade(req, socket, head, ws => { ws.matchId = url.searchParams.get('matchId') || 'demo'; const since = Number(url.searchParams.get('since') || 0); db.balls.filter(b => b.matchId === ws.matchId && b.seq > since).forEach(b => ws.send(JSON.stringify({ type: 'ball', ...b }))); wss.emit('connection', ws, req); });
+  wss.handleUpgrade(req, socket, head, ws => {
+    ws.matchId = url.searchParams.get('matchId') || 'demo'; const since = Math.max(0, Number(url.searchParams.get('since') || 0));
+    // This synchronous replay runs before connection is exposed to broadcasts, preventing a replay/live gap.
+    db.balls.filter(b => b.matchId === ws.matchId && b.seq > since).sort((a,b) => a.seq - b.seq).forEach(b => ws.send(JSON.stringify({ type: 'ball', ...b })));
+    ws.isAlive = true; ws.on('pong', () => { ws.isAlive = true; }); wss.emit('connection', ws, req);
+  });
 });
+setInterval(() => wss.clients.forEach(ws => { if (!ws.isAlive) return ws.terminate(); ws.isAlive = false; ws.ping(); }), 30000).unref();
 const outcomes = [0, 1, 1, 1, 2, 2, 3, 4, 4, 6, 'W', 'WD'];
 const batters = ['Rohit Sharma', 'Shubman Gill', 'Virat Kohli', 'Suryakumar Yadav'];
 // This is the local AI adapter. It derives a single line strictly from delivery fields;

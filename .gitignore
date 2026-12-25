@@ -2,3 +2,5 @@ node_modules/
 data.json
 .env
 npm-debug.log*
+test/.contract-data.json
+test/.ws-load-data.json
