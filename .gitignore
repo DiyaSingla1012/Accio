@@ -1,0 +1,4 @@
+node_modules/
+data.json
+.env
+npm-debug.log*

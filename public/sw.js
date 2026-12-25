@@ -1,0 +1,4 @@
+const CACHE='krikbuzz-v1';const SHELL=['/','/index.html','/style.css','/app.js','/manifest.webmanifest'];
+self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL))));self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch',e=>{if(e.request.method!=='GET')return;if(new URL(e.request.url).pathname.startsWith('/api/matches')){e.respondWith(fetch(e.request).then(r=>{const copy=r.clone();caches.open(CACHE).then(c=>c.put(e.request,copy));return r}).catch(()=>caches.match(e.request)));return}e.respondWith(caches.match(e.request).then(x=>x||fetch(e.request)))});
+self.addEventListener('push',e=>{const d=e.data?.json()||{title:'Krikbuzz wicket!',body:'A wicket has fallen.'};e.waitUntil(self.registration.showNotification(d.title,{body:d.body,tag:'wicket'}))});
