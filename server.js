@@ -17,6 +17,21 @@ const LLM_KEY = process.env.LLM_API_KEY;
 const LLM_MODEL = process.env.LLM_MODEL || 'gpt-4o-mini';
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 const app = express();
+const configuredOrigins = new Set((process.env.FRONTEND_ORIGINS || '').split(',').map(x => x.trim()).filter(Boolean));
+function allowedOrigin(origin) {
+  if (!origin) return true;
+  if (configuredOrigins.has(origin)) return true;
+  try { const url = new URL(origin); return ['localhost', '127.0.0.1'].includes(url.hostname) || url.hostname.endsWith('.vercel.app'); } catch { return false; }
+}
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (allowedOrigin(origin)) {
+    if (origin) res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin'); res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization'); res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  }
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 

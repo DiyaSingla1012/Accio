@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "outputDirectory": "public",
+  "rewrites": [
+    { "source": "/login", "destination": "/index.html" },
+    { "source": "/signup", "destination": "/index.html" },
+    { "source": "/predict", "destination": "/index.html" },
+    { "source": "/chat", "destination": "/index.html" },
+    { "source": "/ask", "destination": "/index.html" }
+  ]
+}
