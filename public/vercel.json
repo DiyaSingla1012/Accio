@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "outputDirectory": "public",
+  "outputDirectory": ".",
   "rewrites": [
     { "source": "/login", "destination": "/index.html" },
     { "source": "/signup", "destination": "/index.html" },

@@ -46,6 +46,10 @@ npm run test:ws   # 50 concurrent WebSocket clients, ordering/duplicates/latency
 
 The latest local 50-client run delivered one simulated sequence to all 50 clients within 9 ms. This is a local test, not a claim of 100,000-fan capacity.
 
+## Vercel static frontend
+
+Deploy the frontend as a separate Vercel project with **Root Directory** set to `public` and **Framework Preset** set to `Other`. The Vercel configuration is intentionally inside `public/vercel.json`; it uses `.` as the static output directory and SPA rewrites for the client routes. Leave Build Command and Install Command empty/overridden so Vercel does not run Node/Express. Render remains the API and WebSocket host.
+
 ## Environment
 
 `JWT_SECRET` is mandatory in production. `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` enable an OpenAI-compatible provider for post-delivery commentary and moderation; deterministic, safe fallbacks keep local demo mode running when no provider is configured. `REDIS_URL` enables cross-instance WebSocket pub/sub. `DATA_FILE` chooses the local demo persistence file.
