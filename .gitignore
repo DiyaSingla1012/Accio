@@ -4,3 +4,4 @@ data.json
 npm-debug.log*
 test/.contract-data.json
 test/.ws-load-data.json
+test/.cors-data.json

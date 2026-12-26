@@ -18,18 +18,28 @@ const LLM_MODEL = process.env.LLM_MODEL || 'gpt-4o-mini';
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 const app = express();
 const configuredOrigins = new Set((process.env.FRONTEND_ORIGINS || '').split(',').map(x => x.trim()).filter(Boolean));
+const explicitOrigins = new Set([
+  'https://accio-two-lac.vercel.app',
+  'https://accio-eqg7qsmye-diyas-projects-5a84d372.vercel.app'
+]);
+// Restrict previews to this project's Vercel deployment naming scheme, not every *.vercel.app site.
+const vercelPreviewOrigin = /^https:\/\/accio-[a-z0-9-]+-diyas-projects-5a84d372\.vercel\.app$/;
+const localhostOrigin = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/;
 function allowedOrigin(origin) {
-  if (!origin) return true;
-  if (configuredOrigins.has(origin)) return true;
-  try { const url = new URL(origin); return ['localhost', '127.0.0.1'].includes(url.hostname) || url.hostname.endsWith('.vercel.app'); } catch { return false; }
+  return Boolean(origin) && (explicitOrigins.has(origin) || configuredOrigins.has(origin) || vercelPreviewOrigin.test(origin) || localhostOrigin.test(origin));
+}
+function applyCors(res, origin) {
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Max-Age', '86400');
 }
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  if (allowedOrigin(origin)) {
-    if (origin) res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin'); res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization'); res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  }
-  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  if (origin && allowedOrigin(origin)) applyCors(res, origin);
+  // The app authenticates with Bearer tokens, not cookies, so credentials are intentionally not enabled.
+  if (req.method === 'OPTIONS') return origin && !allowedOrigin(origin) ? res.sendStatus(403) : res.sendStatus(204);
   next();
 });
 app.use(express.json());
@@ -184,6 +194,8 @@ if (process.env.REDIS_URL) {
 }
 function broadcast(message) { if (redisPublisher?.status === 'ready') redisPublisher.publish('krikbuzz:match-events', JSON.stringify(message)); else broadcastLocal(message); }
 server.on('upgrade', (req, socket, head) => {
+  // Browser WebSocket handshakes include Origin; accept only the same frontend origins as HTTP.
+  if (req.headers.origin && !allowedOrigin(req.headers.origin)) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return socket.destroy(); }
   const url = new URL(req.url, `http://${req.headers.host}`); if (url.pathname !== '/ws') return socket.destroy();
   wss.handleUpgrade(req, socket, head, ws => {
     ws.matchId = url.searchParams.get('matchId') || 'demo'; const since = Math.max(0, Number(url.searchParams.get('since') || 0));
